@@ -1,0 +1,146 @@
+# @noetaris/harness-otel-genai
+
+GenAI semantic-conventions extension for
+[`@noetaris/harness-otel`](https://github.com/noetaris-lab/harness-otel).
+
+## Overview
+
+`genai()` is an extension for the harness OpenTelemetry bridge. It records LLM calls and tool calls
+following the OpenTelemetry **GenAI semantic conventions**: an `invoke_agent` root, `chat` and
+`execute_tool` spans, the GenAI client, agent and tool metrics, and — only if you turn it on — the
+prompts, completions and tool arguments.
+
+The conventions it follows are those of
+[`open-telemetry/semantic-conventions-genai`](https://github.com/open-telemetry/semantic-conventions-genai)
+**at commit `b31e9e8ea26ac1c086d3313d474e31d7c3f391ae`** (2026-09-30). That repository has no
+release yet, and names may still change there; this package follows that commit until it is
+updated on purpose.
+
+## Installation
+
+```sh
+pnpm add @noetaris/harness-otel-genai
+```
+
+Peer dependencies:
+
+```sh
+pnpm add @noetaris/harness @noetaris/harness-otel @opentelemetry/api
+```
+
+Requires `@noetaris/harness-otel` 0.7.0 or later and `@opentelemetry/api` 1.7.0 or later (the
+metrics pass their bucket boundaries as `advice`). Requires Node.js ≥ 22.
+
+## Usage
+
+```ts
+import { createOtelObserver } from '@noetaris/harness-otel'
+import { genai } from '@noetaris/harness-otel-genai'
+import { trace, metrics } from '@opentelemetry/api'
+
+const observer = createOtelObserver(trace.getTracer('my-agent'), {
+  meterProvider: metrics.getMeterProvider(), // omit to record spans only
+  extensions: [genai()],
+})
+
+// the LLM adapter is provided when the agent is created (createAgent)
+await agent.run({ input: 'Hello' }, { observer })
+```
+
+LLM adapters report their calls on their own (`"llm.request"`, then `"llm.response"` or
+`"llm.error"`); tool calls are reported with `runTool` from
+[`@noetaris/harness-types`](https://github.com/noetaris-lab/harness-types). One `genai()` value can be
+passed to several observers: each observer gets its own instruments and state.
+
+For which span is active where, and when you need a context manager, see
+[Active context](https://github.com/noetaris-lab/harness-otel#active-context) in the bridge's README.
+
+## Spans
+
+| Span | Kind | Attributes |
+|---|---|---|
+| `invoke_agent {agentId}` — the root span, renamed | INTERNAL | `gen_ai.operation.name` = `invoke_agent`, `gen_ai.agent.name` = the agent id, `gen_ai.conversation.id` = the session id (plus the bridge's `harness.*` attributes) |
+| `chat {modelId}` | CLIENT | at start: `gen_ai.operation.name` = `chat`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.conversation.id`; at the end: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` |
+| `execute_tool {toolName}` | INTERNAL | at start: `gen_ai.operation.name` = `execute_tool`, `gen_ai.tool.name`, `gen_ai.agent.name`, `gen_ai.tool.call.id`, `gen_ai.conversation.id` |
+
+- The attributes that matter for sampling are set when the span starts, so a sampler sees them.
+- A `chat` span is paired with its response by the call's `callId`, so concurrent calls (e.g. in
+  parallel fork branches) never cross.
+- `gen_ai.response.finish_reasons` maps the adapter's stop reason: `end` → `stop`, `tool_use` →
+  `tool_call`, `max_tokens` → `length`.
+- A call that fails (`"llm.error"`) or a tool that throws ends its span with ERROR status and
+  `error.type` (the error's class name, or `_OTHER`). The root's error status comes from the bridge.
+- A call or tool that never reports back is ended with its run.
+
+The adapters report these provider names: `anthropic`, `openai`, `gcp.gemini`, `ollama`; their
+mock LLMs report `mock`.
+
+## Metrics
+
+Requires the observer's `meterProvider`. The meter is `@noetaris/harness-otel-genai` with the
+package's version; histograms carry the bucket boundaries the conventions recommend.
+
+| Metric | Instrument | Unit | Recorded | Attributes |
+|---|---|---|---|---|
+| `gen_ai.client.operation.duration` | histogram | `s` | each chat call, ok or failed | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `error.type` on failure |
+| `gen_ai.client.inference.usage.input_tokens` / `.output_tokens` | counter | `{token}` | each `"llm.response"` | the three above + `gen_ai.token.modality` = `unknown` |
+| `gen_ai.client.inference.operation.input_tokens` / `.output_tokens` | histogram | `{token}` | each `"llm.response"` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model` |
+| `gen_ai.invoke_agent.duration` | histogram | `s` | end of each top-level run | `gen_ai.agent.name`, `error.type` when the run failed |
+| `gen_ai.invoke_agent.inference_calls` | histogram | `{inference_call}` | end of each top-level run | `gen_ai.agent.name` |
+| `gen_ai.invoke_agent.tool_calls` | histogram | `{tool_call}` | end of each top-level run | `gen_ai.agent.name` |
+| `gen_ai.execute_tool.duration` | histogram | `s` | each tool call | `gen_ai.tool.name`, `gen_ai.agent.name`, `error.type` on failure |
+
+- The call counts include failed calls, and the calls made in fork branches count toward their run.
+- A sub agent is its own run: its calls count toward the sub agent, not the caller.
+- Each run segment (a resume is a new run) records once. A run abandoned by a restart records
+  nothing.
+
+## Content capture
+
+Prompts, completions, tool arguments and tool results are **not** recorded by default. Content
+reaches a span only when **both** the code that produces it and this extension allow it:
+
+| Content | Producer switch (default off) | `genai()` option (default off) | Attribute |
+|---|---|---|---|
+| request messages and tool definitions | the adapter's `captureIO` option | `captureInputs` | `gen_ai.input.messages`, `gen_ai.tool.definitions` on `chat` |
+| response | the adapter's `captureIO` option | `captureOutputs` | `gen_ai.output.messages` on `chat` |
+| tool arguments and result | `runTool`'s `captureIO` option | `captureToolIO` | `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` on `execute_tool` |
+
+```ts
+const llm = new Claude('claude-sonnet-4-6', { captureIO: true })
+const observer = createOtelObserver(tracer, {
+  extensions: [genai({ captureInputs: true, captureOutputs: true, maxContentLength: 4096 })],
+})
+```
+
+- Values are JSON strings in the shapes of the conventions' schemas (`role` / `parts` messages; tool
+  definitions as `{ type: 'function', name, parameters }`, without the description).
+- `maxContentLength` (default `8192`) limits **each string** inside the value: a longer string keeps
+  that many characters plus `…`, and the JSON stays valid. An image longer than the limit keeps its
+  part (`type`, `modality`, `mime_type`) but its `content` becomes `…`.
+- A value that cannot be turned into JSON (a cycle, a `BigInt`) is skipped.
+- A tool's result is recorded only when the tool succeeded. A tool's error is never gated: a failed
+  tool always gets ERROR status.
+
+> **Privacy.** Prompts, completions, tool arguments and images often contain personal or
+> confidential data, and the spans carry them to wherever your traces are stored. Keep capture off
+> in production unless that storage is allowed to hold such data and its access is restricted
+> accordingly. Truncation limits size, not sensitivity.
+
+## Not implemented
+
+- `invoke_workflow`: the root is always `invoke_agent`, also for a graph of steps.
+- `gen_ai.system_instructions`: harness messages have no system role.
+- Cache and reasoning token metrics and attributes; streaming metrics (time to first chunk, time per
+  output chunk).
+- `gen_ai.tool.type`, `gen_ai.tool.description`, `gen_ai.response.model`, `gen_ai.response.id` and
+  `server.*`: the harness events do not carry them.
+
+## Related Packages
+
+- [`@noetaris/harness-otel`](https://github.com/noetaris-lab/harness-otel) — the OpenTelemetry bridge this extension plugs into
+- [`@noetaris/harness-types`](https://github.com/noetaris-lab/harness-types) — the LLM event contract and `runTool`
+
+## License
+
+MIT
