@@ -1,0 +1,57 @@
+{
+  "name": "@noetaris/harness-otel-genai",
+  "version": "0.1.0",
+  "description": "GenAI semantic-conventions extension for @noetaris/harness-otel",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/noetaris-lab/harness-otel-genai.git"
+  },
+  "homepage": "https://github.com/noetaris-lab/harness-otel-genai#readme",
+  "bugs": {
+    "url": "https://github.com/noetaris-lab/harness-otel-genai/issues"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm build && pnpm test",
+    "publish:npm": "pnpm publish --access public --no-git-checks"
+  },
+  "files": [
+    "dist"
+  ],
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "peerDependencies": {
+    "@noetaris/harness": ">=0.8.0",
+    "@noetaris/harness-otel": ">=0.7.0",
+    "@opentelemetry/api": ">=1.7.0"
+  },
+  "devDependencies": {
+    "@noetaris/harness": "link:../core",
+    "@noetaris/harness-otel": "link:../otel",
+    "@noetaris/harness-types": "link:../types",
+    "@opentelemetry/api": "^1.9.1",
+    "@types/node": "^26.6.3",
+    "ajv": "^8.20.0",
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.3",
+    "vitest": "^5.0.3"
+  }
+}
