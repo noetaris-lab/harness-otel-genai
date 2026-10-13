@@ -161,7 +161,12 @@ describe('chat span', () => {
     expect(spanNamed('chat m').end).toHaveBeenCalledOnce()
   })
 
-  it.each([['a TypeError', new TypeError('t'), 'TypeError'], ['a string', 'boom', '_OTHER']])(
+  it.each([
+    ['a TypeError', new TypeError('t'), 'TypeError'],
+    ['a string', 'boom', '_OTHER'],
+    ['an abort', new DOMException('aborted', 'AbortError'), 'AbortError'],
+    ['a timeout', new DOMException('timed out', 'TimeoutError'), 'TimeoutError'],
+  ])(
     'marks the span ERROR on llm.error with %s',
     (_name, error, errorType) => {
       const { emit, spanNamed } = setup()
@@ -176,6 +181,45 @@ describe('chat span', () => {
       expect(span.end).toHaveBeenCalledOnce()
     },
   )
+
+  it('uses _OTHER for a DOMException with an empty name', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.error', failure('c1', new DOMException('x', '')))
+
+    expect(attrOf(spanNamed('chat m'), 'error.type')).toBe('_OTHER')
+  })
+
+  it('records the cache-read and cache-write counts on the chat span', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 10, output: 4, cacheRead: 6, cacheWrite: 2 } }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.usage.cache_read.input_tokens')).toBe(6)
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(2)
+  })
+
+  it('records a cache count of 0', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 10, output: 4, cacheRead: 0 } }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.usage.cache_read.input_tokens')).toBe(0)
+    expect(hasAttr(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(false)
+  })
+
+  it('sets no cache attributes when the response has no cache counts', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1'))
+
+    expect(hasAttr(spanNamed('chat m'), 'gen_ai.usage.cache_read.input_tokens')).toBe(false)
+    expect(hasAttr(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(false)
+  })
 
   it('pairs concurrent calls by callId whatever order they complete in', () => {
     const { emit, spanNamed } = setup()
@@ -267,6 +311,16 @@ describe('tool span', () => {
     expect(bad.end).toHaveBeenCalledOnce()
   })
 
+  it('marks a tool aborted with a DOMException by its name', () => {
+    const { emit, spanNamed, get } = setup()
+    emit('tool.call', toolCall('t1'))
+
+    emit('tool.result', toolResult('t1', { error: new DOMException('aborted', 'AbortError') }))
+
+    expect(attrOf(spanNamed('execute_tool search'), 'error.type')).toBe('AbortError')
+    expect(get('gen_ai.execute_tool.duration').record.mock.calls[0]![1]).toMatchObject({ 'error.type': 'AbortError' })
+  })
+
   it('ignores a result for an unknown toolCallId', () => {
     const { emit } = setup()
 
@@ -338,6 +392,8 @@ describe('metrics', () => {
     ['gen_ai.client.operation.duration', 'histogram', 's', DURATION_S],
     ['gen_ai.client.inference.usage.input_tokens', 'counter', '{token}', undefined],
     ['gen_ai.client.inference.usage.output_tokens', 'counter', '{token}', undefined],
+    ['gen_ai.client.inference.usage.cache_read.input_tokens', 'counter', '{token}', undefined],
+    ['gen_ai.client.inference.usage.cache_write.input_tokens', 'counter', '{token}', undefined],
     ['gen_ai.client.inference.operation.input_tokens', 'histogram', '{token}', TOKENS],
     ['gen_ai.client.inference.operation.output_tokens', 'histogram', '{token}', TOKENS],
     ['gen_ai.invoke_agent.duration', 'histogram', 's', AGENT_S],
@@ -394,6 +450,47 @@ describe('metrics', () => {
     expect(get('gen_ai.client.inference.usage.input_tokens').add).toHaveBeenCalledOnce()
     expect(get('gen_ai.client.inference.operation.output_tokens').record).toHaveBeenCalledOnce()
     expect(get('gen_ai.client.operation.duration').record).not.toHaveBeenCalled()
+  })
+
+  it("records cache counts on the cache counters with the input counter's attributes", () => {
+    const { emit, get } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 10, output: 4, cacheRead: 6, cacheWrite: 2 } }))
+
+    const attrs = { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'p', 'gen_ai.request.model': 'm', 'gen_ai.token.modality': 'unknown' }
+    expect(get('gen_ai.client.inference.usage.cache_read.input_tokens').add.mock.calls).toEqual([[6, attrs]])
+    expect(get('gen_ai.client.inference.usage.cache_write.input_tokens').add.mock.calls).toEqual([[2, attrs]])
+    expect(get('gen_ai.client.inference.usage.input_tokens').add.mock.calls).toEqual([[10, attrs]])
+  })
+
+  it('adds nothing to a cache counter whose count is absent', () => {
+    const { emit, get } = setup()
+    emit('llm.request', request('c1'))
+    emit('llm.request', request('c2'))
+
+    emit('llm.response', response('c1', { tokens: { input: 10, output: 4, cacheRead: 6 } }))
+    emit('llm.response', response('c2'))
+
+    expect(get('gen_ai.client.inference.usage.cache_read.input_tokens').add).toHaveBeenCalledOnce()
+    expect(get('gen_ai.client.inference.usage.cache_write.input_tokens').add).not.toHaveBeenCalled()
+  })
+
+  it('records cache counts for a response with no open span', () => {
+    const { emit, get } = setup()
+
+    emit('llm.response', response('orphan', { tokens: { input: 10, output: 4, cacheRead: 6 } }))
+
+    expect(get('gen_ai.client.inference.usage.cache_read.input_tokens').add).toHaveBeenCalledOnce()
+  })
+
+  it('records the chat duration with the abort name as error.type', () => {
+    const { emit, get } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.error', failure('c1', new DOMException('aborted', 'AbortError')))
+
+    expect(get('gen_ai.client.operation.duration').record.mock.calls[0]![1]).toMatchObject({ 'error.type': 'AbortError' })
   })
 
   it('records the tool duration in seconds, with error.type for a failed tool', () => {
@@ -510,13 +607,13 @@ describe('metrics', () => {
 const messages: Message[] = [{ role: 'user', content: 'hello' }]
 const tools: Tool[] = [{ name: 'search', description: 'd', inputSchema: { type: 'object' } }]
 const output: LLMResponse = { text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 1, outputTokens: 1 } }
-const CAPTURED = ['gen_ai.input.messages', 'gen_ai.tool.definitions', 'gen_ai.output.messages', 'gen_ai.tool.call.arguments', 'gen_ai.tool.call.result']
+const CAPTURED = ['gen_ai.input.messages', 'gen_ai.tool.definitions', 'gen_ai.system_instructions', 'gen_ai.output.messages', 'gen_ai.tool.call.arguments', 'gen_ai.tool.call.result']
 
 describe('content capture', () => {
 
   function fullCall(options?: GenAIOptions) {
     const s = setup(options)
-    s.emit('llm.request', request('c1', { messages, tools }))
+    s.emit('llm.request', request('c1', { messages, tools, system: 'Be brief.' }))
     s.emit('llm.response', response('c1', { output }))
     s.emit('tool.call', toolCall('t1', { input: { q: 'x' } }))
     s.emit('tool.result', toolResult('t1', { result: { hits: 1 } }))
@@ -604,5 +701,41 @@ describe('content capture', () => {
     const parsed = JSON.parse(attrOf(spanNamed('chat m'), 'gen_ai.input.messages') as string) as Array<{ parts: Array<{ content: string }> }>
     expect(parsed[0]!.parts[0]!.content).toBe(exact + '…')
     expect(parsed[1]!.parts[0]!.content).toBe(exact)
+  })
+
+  it('puts the system instructions on the chat span with captureInputs', () => {
+    const { emit, spanNamed } = setup({ captureInputs: true })
+
+    emit('llm.request', request('c1', { messages, system: 'Be brief.' }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.system_instructions')).toBe('[{"type":"text","content":"Be brief."}]')
+  })
+
+  it.each([
+    ['text blocks', [{ type: 'text', text: 'a', cachePoint: true }, { type: 'text', text: 'b' }], '[{"type":"text","content":"a"},{"type":"text","content":"b"}]'],
+    ['an empty string', '', '[{"type":"text","content":""}]'],
+    ['an empty array', [], '[]'],
+  ])('records system instructions given as %s on the chat span', (_label, system, expected) => {
+    const { emit, spanNamed } = setup({ captureInputs: true })
+
+    emit('llm.request', request('c1', { system }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.system_instructions')).toBe(expected)
+  })
+
+  it('sets no system instructions when the request has none', () => {
+    const { emit, spanNamed } = setup({ captureInputs: true })
+
+    emit('llm.request', request('c1', { messages }))
+
+    expect(hasAttr(spanNamed('chat m'), 'gen_ai.system_instructions')).toBe(false)
+  })
+
+  it('cuts system instructions to maxContentLength', () => {
+    const { emit, spanNamed } = setup({ captureInputs: true, maxContentLength: 5 })
+
+    emit('llm.request', request('c1', { system: 'abcdefg' }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.system_instructions')).toBe('[{"type":"text","content":"abcde…"}]')
   })
 })

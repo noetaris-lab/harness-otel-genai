@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, it, expect } from 'vitest'
 import { Ajv } from 'ajv'
 import type { LLMResponse, Message, Tool } from '@noetaris/harness-types'
-import { json, limit, toInputMessages, toOutputMessages, toToolDefinitions } from './content.js'
+import { json, limit, toInputMessages, toOutputMessages, toSystemInstructions, toToolDefinitions } from './content.js'
 
 // ---- Semconv schemas at the pinned commit (test/fixtures/semconv/SOURCE.md) ----
 
@@ -14,6 +14,7 @@ const ajv = new Ajv({ strict: false })
 const validInput = ajv.compile(schema('gen-ai-input-messages'))
 const validOutput = ajv.compile(schema('gen-ai-output-messages'))
 const validTools = ajv.compile(schema('gen-ai-tool-definitions'))
+const validSystem = ajv.compile(schema('gen-ai-system-instructions'))
 
 const BIG = 8192
 const IMAGE = 'iVBORw0KGgo='
@@ -84,6 +85,25 @@ describe('toInputMessages', () => {
 
     expect(toInputMessages([image('AAAAAA')], 5)[0]!.parts).toEqual([{ type: 'blob', modality: 'image', mime_type: 'image/jpeg', content: '…' }])
     expect(toInputMessages([image('AAAAA')], 5)[0]!.parts).toEqual([{ type: 'blob', modality: 'image', mime_type: 'image/jpeg', content: 'AAAAA' }])
+  })
+})
+
+describe('toSystemInstructions', () => {
+
+  it('maps a string and text blocks to text parts that match the schema', () => {
+    const fromString = toSystemInstructions('Be brief.', BIG)
+    const fromBlocks = toSystemInstructions([{ type: 'text', text: 'a', cachePoint: true }, { type: 'text', text: 'b' }], BIG)
+
+    expect(fromString).toEqual([{ type: 'text', content: 'Be brief.' }])
+    expect(fromBlocks).toEqual([{ type: 'text', content: 'a' }, { type: 'text', content: 'b' }])
+    expect(validSystem(fromString)).toBe(true)
+    expect(validSystem(fromBlocks)).toBe(true)
+  })
+
+  it('keeps empty values and cuts long text', () => {
+    expect(toSystemInstructions('', BIG)).toEqual([{ type: 'text', content: '' }])
+    expect(toSystemInstructions([], BIG)).toEqual([])
+    expect(toSystemInstructions('abcdefg', 5)).toEqual([{ type: 'text', content: 'abcde…' }])
   })
 })
 

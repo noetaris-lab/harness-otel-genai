@@ -60,7 +60,7 @@ For which span is active where, and when you need a context manager, see
 | Span | Kind | Attributes |
 |---|---|---|
 | `invoke_agent {agentId}` — the root span, renamed | INTERNAL | `gen_ai.operation.name` = `invoke_agent`, `gen_ai.agent.name` = the agent id, `gen_ai.conversation.id` = the session id (plus the bridge's `harness.*` attributes) |
-| `chat {modelId}` | CLIENT | at start: `gen_ai.operation.name` = `chat`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.conversation.id`; at the end: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` |
+| `chat {modelId}` | CLIENT | at start: `gen_ai.operation.name` = `chat`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.conversation.id`; at the end: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens` (each only when the adapter reports it), `gen_ai.response.finish_reasons` |
 | `execute_tool {toolName}` | INTERNAL | at start: `gen_ai.operation.name` = `execute_tool`, `gen_ai.tool.name`, `gen_ai.agent.name`, `gen_ai.tool.call.id`, `gen_ai.conversation.id` |
 
 - The attributes that matter for sampling are set when the span starts, so a sampler sees them.
@@ -69,7 +69,11 @@ For which span is active where, and when you need a context manager, see
 - `gen_ai.response.finish_reasons` maps the adapter's stop reason: `end` → `stop`, `tool_use` →
   `tool_call`, `max_tokens` → `length`.
 - A call that fails (`"llm.error"`) or a tool that throws ends its span with ERROR status and
-  `error.type` (the error's class name, or `_OTHER`). The root's error status comes from the bridge.
+  `error.type`: a `DOMException`'s name — `AbortError` for a call cancelled through its `signal`,
+  `TimeoutError` for `AbortSignal.timeout()` — else the error's class name, or `_OTHER`. The same
+  value goes on the duration metrics. The root's error status comes from the bridge.
+- `gen_ai.usage.input_tokens` is the total input, cached tokens included; the two cache attributes
+  are parts of it. `0` is recorded; a count the adapter does not report is left out.
 - A call or tool that never reports back is ended with its run.
 
 The adapters report these provider names: `anthropic`, `openai`, `gcp.gemini`, `ollama`; their
@@ -84,12 +88,16 @@ package's version; histograms carry the bucket boundaries the conventions recomm
 |---|---|---|---|---|
 | `gen_ai.client.operation.duration` | histogram | `s` | each chat call, ok or failed | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `error.type` on failure |
 | `gen_ai.client.inference.usage.input_tokens` / `.output_tokens` | counter | `{token}` | each `"llm.response"` | the three above + `gen_ai.token.modality` = `unknown` |
+| `gen_ai.client.inference.usage.cache_read.input_tokens` / `.cache_write.input_tokens` | counter | `{token}` | each `"llm.response"` that carries that count | same as the input counter |
 | `gen_ai.client.inference.operation.input_tokens` / `.output_tokens` | histogram | `{token}` | each `"llm.response"` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model` |
 | `gen_ai.invoke_agent.duration` | histogram | `s` | end of each top-level run | `gen_ai.agent.name`, `error.type` when the run failed |
 | `gen_ai.invoke_agent.inference_calls` | histogram | `{inference_call}` | end of each top-level run | `gen_ai.agent.name` |
 | `gen_ai.invoke_agent.tool_calls` | histogram | `{tool_call}` | end of each top-level run | `gen_ai.agent.name` |
 | `gen_ai.execute_tool.duration` | histogram | `s` | each tool call | `gen_ai.tool.name`, `gen_ai.agent.name`, `error.type` on failure |
 
+- The cache counters are parts of the input counter. Which counts an adapter reports: Anthropic
+  both; OpenAI read always, write when OpenAI reports it; Gemini read only; Ollama none. A count
+  that is not reported adds nothing (it is unknown, not `0`).
 - The call counts include failed calls, and the calls made in fork branches count toward their run.
 - A sub agent is its own run: its calls count toward the sub agent, not the caller.
 - Each run segment (a resume is a new run) records once. A run abandoned by a restart records
@@ -103,6 +111,7 @@ reaches a span only when **both** the code that produces it and this extension a
 | Content | Producer switch (default off) | `genai()` option (default off) | Attribute |
 |---|---|---|---|
 | request messages and tool definitions | the adapter's `captureIO` option | `captureInputs` | `gen_ai.input.messages`, `gen_ai.tool.definitions` on `chat` |
+| system prompt (the `system` option of `invoke`) | the adapter's `captureIO` option | `captureInputs` | `gen_ai.system_instructions` on `chat` |
 | response | the adapter's `captureIO` option | `captureOutputs` | `gen_ai.output.messages` on `chat` |
 | tool arguments and result | `runTool`'s `captureIO` option | `captureToolIO` | `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` on `execute_tool` |
 
@@ -114,7 +123,9 @@ const observer = createOtelObserver(tracer, {
 ```
 
 - Values are JSON strings in the shapes of the conventions' schemas (`role` / `parts` messages; tool
-  definitions as `{ type: 'function', name, parameters }`, without the description).
+  definitions as `{ type: 'function', name, parameters }`, without the description; system
+  instructions as an array of `{ type: 'text', content }` parts, one per text block, or one for a
+  string).
 - `maxContentLength` (default `8192`) limits **each string** inside the value: a longer string keeps
   that many characters plus `…`, and the JSON stays valid. An image longer than the limit keeps its
   part (`type`, `modality`, `mime_type`) but its `content` becomes `…`.
@@ -122,7 +133,7 @@ const observer = createOtelObserver(tracer, {
 - A tool's result is recorded only when the tool succeeded. A tool's error is never gated: a failed
   tool always gets ERROR status.
 
-> **Privacy.** Prompts, completions, tool arguments and images often contain personal or
+> **Privacy.** Prompts, system instructions, completions, tool arguments and images often contain personal or
 > confidential data, and the spans carry them to wherever your traces are stored. Keep capture off
 > in production unless that storage is allowed to hold such data and its access is restricted
 > accordingly. Truncation limits size, not sensitivity.
@@ -130,9 +141,10 @@ const observer = createOtelObserver(tracer, {
 ## Not implemented
 
 - `invoke_workflow`: the root is always `invoke_agent`, also for a graph of steps.
-- `gen_ai.system_instructions`: harness messages have no system role.
-- Cache and reasoning token metrics and attributes; streaming metrics (time to first chunk, time per
-  output chunk).
+- Reasoning token metrics and attributes; streaming metrics (time to first chunk, time per output
+  chunk).
+- Per-modality cache counts (`gen_ai.usage.text.cache_read.input_tokens` and the like): the
+  adapters do not split tokens by modality.
 - `gen_ai.tool.type`, `gen_ai.tool.description`, `gen_ai.response.model`, `gen_ai.response.id` and
   `server.*`: the harness events do not carry them.
 

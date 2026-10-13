@@ -1,4 +1,4 @@
-import type { ContentBlock, LLMResponse, Message, Tool, ToolCall } from '@noetaris/harness-types'
+import type { ContentBlock, LLMResponse, Message, TextBlock, Tool, ToolCall } from '@noetaris/harness-types'
 
 // Harness shapes → GenAI semantic-convention shapes (`model/gen-ai/*.json`). Every captured string
 // is cut to `max` characters; the structure is kept, so the JSON stays valid.
@@ -64,7 +64,7 @@ function assistantParts(content: string | undefined, toolCalls: readonly ToolCal
   ]
 }
 
-/** `gen_ai.input.messages`. Harness has no system role, so there are no system instructions. */
+/** `gen_ai.input.messages`. The system prompt is not a message; it goes on `gen_ai.system_instructions` (see {@link toSystemInstructions}). */
 export function toInputMessages(messages: readonly Message[], max: number): Array<{ role: string; parts: Part[] }> {
   return messages.map(m => {
     switch (m.role) {
@@ -76,6 +76,11 @@ export function toInputMessages(messages: readonly Message[], max: number): Arra
         return { role: 'tool', parts: [{ type: 'tool_call_response', id: m.toolCallId, response: limit(m.content, max) }] }
     }
   })
+}
+
+/** `gen_ai.system_instructions`: one text part for a string, one per block for text blocks (`cachePoint` is not recorded). */
+export function toSystemInstructions(system: string | readonly TextBlock[], max: number): Part[] {
+  return typeof system === 'string' ? [text(system, max)] : system.map(b => text(b.text, max))
 }
 
 /** `gen_ai.output.messages`. The finish reason goes on `gen_ai.response.finish_reasons`, not here. */

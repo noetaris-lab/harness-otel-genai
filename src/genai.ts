@@ -3,7 +3,7 @@ import { SpanKind, SpanStatusCode } from '@opentelemetry/api'
 import type { StepContext } from '@noetaris/harness'
 import type { LLMResponse } from '@noetaris/harness-types'
 import type { LineageInfo, OtelExtension, OtelExtensionHooks } from '@noetaris/harness-otel'
-import { json, limit, toInputMessages, toOutputMessages, toToolDefinitions } from './content.js'
+import { json, limit, toInputMessages, toOutputMessages, toSystemInstructions, toToolDefinitions } from './content.js'
 import { PACKAGE_VERSION } from './version.js'
 
 /** Options for {@link genai}. Content is never captured by default: it may be large or sensitive. */
@@ -36,6 +36,8 @@ function createInstruments(meter: Meter) {
     operationDuration: histogram('gen_ai.client.operation.duration', 's', OPERATION_SECONDS),
     usageInput: meter.createCounter('gen_ai.client.inference.usage.input_tokens', { unit: '{token}' }),
     usageOutput: meter.createCounter('gen_ai.client.inference.usage.output_tokens', { unit: '{token}' }),
+    usageCacheRead: meter.createCounter('gen_ai.client.inference.usage.cache_read.input_tokens', { unit: '{token}' }),
+    usageCacheWrite: meter.createCounter('gen_ai.client.inference.usage.cache_write.input_tokens', { unit: '{token}' }),
     operationInput: histogram('gen_ai.client.inference.operation.input_tokens', '{token}', TOKEN_COUNTS),
     operationOutput: histogram('gen_ai.client.inference.operation.output_tokens', '{token}', TOKEN_COUNTS),
     agentDuration: histogram('gen_ai.invoke_agent.duration', 's', AGENT_SECONDS),
@@ -68,8 +70,12 @@ const seconds = (startedAt: number): number => (Date.now() - startedAt) / 1000
 const chatAttributes = (providerName: string, modelId: string): Attributes =>
   ({ 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': providerName, 'gen_ai.request.model': modelId })
 
-/** The general `error.type` value: the class name of an `Error`, else `_OTHER`. */
+/**
+ * The general `error.type` value: a `DOMException`'s name (`AbortError` for a cancelled call,
+ * `TimeoutError` for `AbortSignal.timeout()`), else the class name of an `Error`, else `_OTHER`.
+ */
 function errorType(error: unknown): string {
+  if (error instanceof DOMException) return error.name !== '' ? error.name : '_OTHER'
   return error instanceof Error && error.constructor.name !== '' ? error.constructor.name : '_OTHER'
 }
 
@@ -110,6 +116,8 @@ export function genai(options?: GenAIOptions): OtelExtension {
       if (options?.captureInputs === true) {
         if (Array.isArray(p['messages'])) setJson(span, 'gen_ai.input.messages', toInputMessages(p['messages'], max))
         if (Array.isArray(p['tools'])) setJson(span, 'gen_ai.tool.definitions', toToolDefinitions(p['tools'], max))
+        const system = p['system']
+        if (isString(system) || Array.isArray(system)) setJson(span, 'gen_ai.system_instructions', toSystemInstructions(system, max))
       }
       state.chats.set(callId, { span, startedAt: Date.now(), attributes })
     }
@@ -120,10 +128,16 @@ export function genai(options?: GenAIOptions): OtelExtension {
       // as: optional chaining reads nothing from a missing or non-object tokens value
       const input = (tokens as Payload | undefined)?.['input']
       const output = (tokens as Payload | undefined)?.['output'] // as: see input
+      // Parts of the input count; absent when the adapter cannot know them.
+      const cacheRead = (tokens as Payload | undefined)?.['cacheRead'] // as: see input
+      const cacheWrite = (tokens as Payload | undefined)?.['cacheWrite'] // as: see input
       const base = chatAttributes(providerName, modelId)
       if (metrics !== undefined && isNumber(input) && isNumber(output)) {
-        metrics.usageInput.add(input, { ...base, 'gen_ai.token.modality': 'unknown' })
-        metrics.usageOutput.add(output, { ...base, 'gen_ai.token.modality': 'unknown' })
+        const usage = { ...base, 'gen_ai.token.modality': 'unknown' }
+        metrics.usageInput.add(input, usage)
+        metrics.usageOutput.add(output, usage)
+        if (isNumber(cacheRead)) metrics.usageCacheRead.add(cacheRead, usage)
+        if (isNumber(cacheWrite)) metrics.usageCacheWrite.add(cacheWrite, usage)
         metrics.operationInput.record(input, base)
         metrics.operationOutput.record(output, base)
       }
@@ -133,6 +147,8 @@ export function genai(options?: GenAIOptions): OtelExtension {
       if (isNumber(input) && isNumber(output)) {
         chat.span.setAttribute('gen_ai.usage.input_tokens', input)
         chat.span.setAttribute('gen_ai.usage.output_tokens', output)
+        if (isNumber(cacheRead)) chat.span.setAttribute('gen_ai.usage.cache_read.input_tokens', cacheRead)
+        if (isNumber(cacheWrite)) chat.span.setAttribute('gen_ai.usage.cache_write.input_tokens', cacheWrite)
       }
       const finish = isString(stopReason) ? FINISH_REASONS[stopReason] : undefined
       if (finish !== undefined) chat.span.setAttribute('gen_ai.response.finish_reasons', [finish])
