@@ -60,7 +60,7 @@ For which span is active where, and when you need a context manager, see
 | Span | Kind | Attributes |
 |---|---|---|
 | `invoke_agent {agentId}` — the root span, renamed | INTERNAL | `gen_ai.operation.name` = `invoke_agent`, `gen_ai.agent.name` = the agent id, `gen_ai.conversation.id` = the session id (plus the bridge's `harness.*` attributes) |
-| `chat {modelId}` | CLIENT | at start: `gen_ai.operation.name` = `chat`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.conversation.id`; at the end: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens` (each only when the adapter reports it), `gen_ai.response.finish_reasons` |
+| `chat {modelId}` | CLIENT | at start: `gen_ai.operation.name` = `chat`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.conversation.id`; at the end: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens` (each only when the adapter reports it), `harness.usage.cache_write.<ttl>.input_tokens` per cache TTL when the adapter reports the split (e.g. `harness.usage.cache_write.5m.input_tokens`), `gen_ai.response.finish_reasons` |
 | `execute_tool {toolName}` | INTERNAL | at start: `gen_ai.operation.name` = `execute_tool`, `gen_ai.tool.name`, `gen_ai.agent.name`, `gen_ai.tool.call.id`, `gen_ai.conversation.id` |
 
 - The attributes that matter for sampling are set when the span starts, so a sampler sees them.
@@ -74,6 +74,9 @@ For which span is active where, and when you need a context manager, see
   value goes on the duration metrics. The root's error status comes from the bridge.
 - `gen_ai.usage.input_tokens` is the total input, cached tokens included; the two cache attributes
   are parts of it. `0` is recorded; a count the adapter does not report is left out.
+- The `harness.usage.cache_write.<ttl>.input_tokens` attributes are parts of
+  `gen_ai.usage.cache_write.input_tokens`, one per TTL label the adapter reports. A split that is not
+  an object of counts, or does not add up to the total, is ignored: only the total is set.
 - A call or tool that never reports back is ended with its run.
 
 The adapters report these provider names: `anthropic`, `openai`, `gcp.gemini`, `ollama`; their
@@ -88,7 +91,7 @@ package's version; histograms carry the bucket boundaries the conventions recomm
 |---|---|---|---|---|
 | `gen_ai.client.operation.duration` | histogram | `s` | each chat call, ok or failed | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `error.type` on failure |
 | `gen_ai.client.inference.usage.input_tokens` / `.output_tokens` | counter | `{token}` | each `"llm.response"` | the three above + `gen_ai.token.modality` = `unknown` |
-| `gen_ai.client.inference.usage.cache_read.input_tokens` / `.cache_write.input_tokens` | counter | `{token}` | each `"llm.response"` that carries that count | same as the input counter |
+| `gen_ai.client.inference.usage.cache_read.input_tokens` / `.cache_write.input_tokens` | counter | `{token}` | each `"llm.response"` that carries that count; cache writes once per TTL when the adapter reports the split | same as the input counter; cache writes split by TTL add `harness.cache.ttl` = the TTL label |
 | `gen_ai.client.inference.operation.input_tokens` / `.output_tokens` | histogram | `{token}` | each `"llm.response"` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model` |
 | `gen_ai.invoke_agent.duration` | histogram | `s` | end of each top-level run | `gen_ai.agent.name`, `error.type` when the run failed |
 | `gen_ai.invoke_agent.inference_calls` | histogram | `{inference_call}` | end of each top-level run | `gen_ai.agent.name` |
@@ -98,6 +101,11 @@ package's version; histograms carry the bucket boundaries the conventions recomm
 - The cache counters are parts of the input counter. Which counts an adapter reports: Anthropic
   both; OpenAI read always, write when OpenAI reports it; Gemini read only; Ollama none. A count
   that is not reported adds nothing (it is unknown, not `0`).
+- Cache writes split by TTL: Anthropic reports `5m` and `1h`; OpenAI reports `30m` when it reports
+  writes (from `@noetaris/harness-openai` 0.11.0). Summing the cache-write counter over
+  `harness.cache.ttl` gives the total. A split that is malformed or does not add up to the total is
+  ignored, and the total is added once without the attribute, as for an adapter that reports no
+  split. The GenAI conventions define no cache TTL attribute, hence the `harness.*` names.
 - The call counts include failed calls, and the calls made in fork branches count toward their run.
 - A sub agent is its own run: its calls count toward the sub agent, not the caller.
 - Each run segment (a resume is a new run) records once. A run abandoned by a restart records

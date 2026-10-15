@@ -64,6 +64,7 @@ type Payload = Record<string, unknown>
 
 const isString = (v: unknown): v is string => typeof v === 'string'
 const isNumber = (v: unknown): v is number => typeof v === 'number'
+const isFiniteNumber = (v: unknown): v is number => Number.isFinite(v)
 const seconds = (startedAt: number): number => (Date.now() - startedAt) / 1000
 
 /** The attributes a chat span starts with, and its duration and token metrics carry. */
@@ -82,6 +83,23 @@ function errorType(error: unknown): string {
 function markError(span: Span, error: unknown): void {
   span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) })
   span.setAttribute('error.type', errorType(error))
+}
+
+/**
+ * The cache-write split by TTL as `[label, count]` pairs, or `undefined` when it can't be trusted:
+ * it must be a plain object with at least one entry, non-empty labels and finite counts >= 0
+ * that add up to `cacheWrite`. A split that contradicts the total is never recorded.
+ */
+function ttlSplit(cacheWrite: number, raw: unknown): Array<[string, number]> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const entries = Object.entries(raw)
+  if (entries.length === 0) return undefined
+  let sum = 0
+  for (const [label, count] of entries) {
+    if (label === '' || !isFiniteNumber(count) || count < 0) return undefined
+    sum += count
+  }
+  return sum === cacheWrite ? entries as Array<[string, number]> : undefined // as: every count checked above
 }
 
 /** Set `key` to the JSON of `value`, unless it cannot be serialized. */
@@ -131,13 +149,19 @@ export function genai(options?: GenAIOptions): OtelExtension {
       // Parts of the input count; absent when the adapter cannot know them.
       const cacheRead = (tokens as Payload | undefined)?.['cacheRead'] // as: see input
       const cacheWrite = (tokens as Payload | undefined)?.['cacheWrite'] // as: see input
+      // Parts of cacheWrite by cache TTL, when the adapter reports a split that adds up.
+      const byTtl = isNumber(cacheWrite) ? ttlSplit(cacheWrite, (tokens as Payload | undefined)?.['cacheWriteByTtl']) : undefined // as: see input
       const base = chatAttributes(providerName, modelId)
       if (metrics !== undefined && isNumber(input) && isNumber(output)) {
         const usage = { ...base, 'gen_ai.token.modality': 'unknown' }
         metrics.usageInput.add(input, usage)
         metrics.usageOutput.add(output, usage)
         if (isNumber(cacheRead)) metrics.usageCacheRead.add(cacheRead, usage)
-        if (isNumber(cacheWrite)) metrics.usageCacheWrite.add(cacheWrite, usage)
+        if (byTtl !== undefined) {
+          for (const [ttl, count] of byTtl) metrics.usageCacheWrite.add(count, { ...usage, 'harness.cache.ttl': ttl })
+        } else if (isNumber(cacheWrite)) {
+          metrics.usageCacheWrite.add(cacheWrite, usage)
+        }
         metrics.operationInput.record(input, base)
         metrics.operationOutput.record(output, base)
       }
@@ -149,6 +173,7 @@ export function genai(options?: GenAIOptions): OtelExtension {
         chat.span.setAttribute('gen_ai.usage.output_tokens', output)
         if (isNumber(cacheRead)) chat.span.setAttribute('gen_ai.usage.cache_read.input_tokens', cacheRead)
         if (isNumber(cacheWrite)) chat.span.setAttribute('gen_ai.usage.cache_write.input_tokens', cacheWrite)
+        for (const [ttl, count] of byTtl ?? []) chat.span.setAttribute(`harness.usage.cache_write.${ttl}.input_tokens`, count)
       }
       const finish = isString(stopReason) ? FINISH_REASONS[stopReason] : undefined
       if (finish !== undefined) chat.span.setAttribute('gen_ai.response.finish_reasons', [finish])

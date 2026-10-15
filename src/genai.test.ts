@@ -84,6 +84,9 @@ function setup(options?: GenAIOptions, withMeter = true) {
 
 const attrOf = (span: Span, key: string): unknown => vi.mocked(span.setAttribute).mock.calls.find(c => c[0] === key)?.[1]
 const hasAttr = (span: Span, key: string): boolean => vi.mocked(span.setAttribute).mock.calls.some(c => c[0] === key)
+// The per-TTL cache-write attributes set on a span, in order.
+const ttlAttrs = (span: Span): unknown[][] =>
+  vi.mocked(span.setAttribute).mock.calls.filter(c => c[0].startsWith('harness.usage.cache_write.')).map(c => [c[0], c[1]])
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -219,6 +222,38 @@ describe('chat span', () => {
 
     expect(hasAttr(spanNamed('chat m'), 'gen_ai.usage.cache_read.input_tokens')).toBe(false)
     expect(hasAttr(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(false)
+  })
+
+  it('records the cache writes per TTL next to the total on the chat span', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 300, output: 4, cacheWrite: 248, cacheWriteByTtl: { '5m': 148, '1h': 100 } } }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(248)
+    expect(ttlAttrs(spanNamed('chat m'))).toEqual([
+      ['harness.usage.cache_write.5m.input_tokens', 148],
+      ['harness.usage.cache_write.1h.input_tokens', 100],
+    ])
+  })
+
+  it('sets only the total on the span when the split does not add up', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 300, output: 4, cacheWrite: 248, cacheWriteByTtl: { '5m': 100, '1h': 100 } } }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(248)
+    expect(ttlAttrs(spanNamed('chat m'))).toEqual([])
+  })
+
+  it('keeps a zero TTL entry on the span', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 300, output: 4, cacheWrite: 248, cacheWriteByTtl: { '5m': 248, '1h': 0 } } }))
+
+    expect(ttlAttrs(spanNamed('chat m'))).toContainEqual(['harness.usage.cache_write.1h.input_tokens', 0])
   })
 
   it('pairs concurrent calls by callId whatever order they complete in', () => {
@@ -482,6 +517,75 @@ describe('metrics', () => {
     emit('llm.response', response('orphan', { tokens: { input: 10, output: 4, cacheRead: 6 } }))
 
     expect(get('gen_ai.client.inference.usage.cache_read.input_tokens').add).toHaveBeenCalledOnce()
+  })
+
+  describe('cache writes split by TTL', () => {
+    const attrs = { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'p', 'gen_ai.request.model': 'm', 'gen_ai.token.modality': 'unknown' }
+    const W = 'gen_ai.client.inference.usage.cache_write.input_tokens'
+    const split = { input: 300, output: 4, cacheWrite: 248, cacheWriteByTtl: { '5m': 148, '1h': 100 } }
+
+    it('records the cache writes once per TTL, with harness.cache.ttl, when the split adds up', () => {
+      const { emit, get } = setup()
+      emit('llm.request', request('c1'))
+
+      emit('llm.response', response('c1', { tokens: split }))
+
+      expect(get(W).add.mock.calls).toEqual([
+        [148, { ...attrs, 'harness.cache.ttl': '5m' }],
+        [100, { ...attrs, 'harness.cache.ttl': '1h' }],
+      ])
+      expect(get('gen_ai.client.inference.usage.input_tokens').add.mock.calls).toEqual([[300, attrs]])
+    })
+
+    it('keeps a zero TTL entry', () => {
+      const { emit, get } = setup()
+      emit('llm.request', request('c1'))
+
+      emit('llm.response', response('c1', { tokens: { input: 300, output: 4, cacheWrite: 248, cacheWriteByTtl: { '5m': 248, '1h': 0 } } }))
+
+      expect(get(W).add.mock.calls).toEqual([
+        [248, { ...attrs, 'harness.cache.ttl': '5m' }],
+        [0, { ...attrs, 'harness.cache.ttl': '1h' }],
+      ])
+    })
+
+    it.each([
+      ['a split that does not add up', 248, { '5m': 100, '1h': 100 }],
+      ['an array', 248, [148, 100]],
+      ['null', 248, null],
+      ['a non-number value', 248, { '5m': true, '1h': 247 }],
+      ['a negative value', 248, { '5m': 300, '1h': -52 }],
+      ['a non-finite value', Infinity, { '5m': Infinity }],
+      ['an empty label', 248, { '': 248 }],
+      ['an empty split', 0, {}],
+    ])('falls back to one add of the total for %s', (_label, cacheWrite, cacheWriteByTtl) => {
+      const { emit, get } = setup()
+      emit('llm.request', request('c1'))
+
+      emit('llm.response', response('c1', { tokens: { input: 300, output: 4, cacheWrite, cacheWriteByTtl } }))
+
+      expect(get(W).add.mock.calls).toEqual([[cacheWrite, attrs]])
+    })
+
+    it('adds no cache write for a split without a total', () => {
+      const { emit, get } = setup()
+      emit('llm.request', request('c1'))
+
+      emit('llm.response', response('c1', { tokens: { input: 300, output: 4, cacheWriteByTtl: { '5m': 5 } } }))
+
+      expect(get(W).add).not.toHaveBeenCalled()
+    })
+
+    it('records the TTL split for a response with no open span', () => {
+      const { emit, get } = setup()
+
+      emit('llm.response', response('orphan', { tokens: split }))
+
+      expect(get(W).add.mock.calls).toEqual([
+        [148, { ...attrs, 'harness.cache.ttl': '5m' }],
+        [100, { ...attrs, 'harness.cache.ttl': '1h' }],
+      ])
+    })
   })
 
   it('records the chat duration with the abort name as error.type', () => {
