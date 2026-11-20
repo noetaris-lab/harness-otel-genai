@@ -138,7 +138,7 @@ describe('chat span', () => {
     expect(spanNamed('chat m').end).not.toHaveBeenCalled()
   })
 
-  it.each([['end', 'stop'], ['tool_use', 'tool_call'], ['max_tokens', 'length']])(
+  it.each([['end', 'stop'], ['tool_use', 'tool_call'], ['max_tokens', 'length'], ['refusal', 'content_filter']])(
     'closes on llm.response with usage and stopReason %s mapped to %s',
     (stopReason, finish) => {
       const { emit, spanNamed } = setup()

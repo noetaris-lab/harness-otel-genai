@@ -27,7 +27,7 @@ const AGENT_SECONDS = [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.
 const CALL_COUNTS = [1, 2, 4, 8, 16, 32, 64, 128]
 const TOKEN_COUNTS = [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
 
-const FINISH_REASONS: Record<string, string> = { end: 'stop', tool_use: 'tool_call', max_tokens: 'length' }
+const FINISH_REASONS: Record<string, string> = { end: 'stop', tool_use: 'tool_call', max_tokens: 'length', refusal: 'content_filter' }
 
 function createInstruments(meter: Meter) {
   const histogram = (name: string, unit: string, buckets: number[]): Histogram =>

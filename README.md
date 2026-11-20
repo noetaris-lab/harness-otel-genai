@@ -67,7 +67,7 @@ For which span is active where, and when you need a context manager, see
 - A `chat` span is paired with its response by the call's `callId`, so concurrent calls (e.g. in
   parallel fork branches) never cross.
 - `gen_ai.response.finish_reasons` maps the adapter's stop reason: `end` → `stop`, `tool_use` →
-  `tool_call`, `max_tokens` → `length`.
+  `tool_call`, `max_tokens` → `length`, `refusal` → `content_filter`.
 - A call that fails (`"llm.error"`) or a tool that throws ends its span with ERROR status and
   `error.type`: a `DOMException`'s name — `AbortError` for a call cancelled through its `signal`,
   `TimeoutError` for `AbortSignal.timeout()` — else the error's class name, or `_OTHER`. The same
