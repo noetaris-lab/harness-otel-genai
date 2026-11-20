@@ -878,4 +878,46 @@ describe('content capture', () => {
 
     expect(attrOf(spanNamed('chat m'), 'gen_ai.system_instructions')).toBe('[{"type":"text","content":"abcde…"}]')
   })
+
+  it('leaves provider state out of captured tool calls while keeping their id, name and arguments', () => {
+    const { emit, startSpan, spanNamed } = setup({ captureInputs: true, captureOutputs: true, captureToolIO: true })
+    const SECRET = 'provider-state-marker-7f3a'
+    const providerState = {
+      anthropic: { blocks: [{ type: 'thinking', thinking: `${SECRET} plain thoughts`, signature: `${SECRET}-sig` }] },
+      gemini: { thoughtSignature: `${SECRET}-c2ln` },
+    }
+    const history: Message[] = [
+      { role: 'user', content: 'find it' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'tc-in', name: 'search', input: { q: 'in' }, providerState }] },
+      { role: 'tool', toolCallId: 'tc-in', content: 'found' },
+    ]
+    const answer: LLMResponse = {
+      text: '',
+      toolCalls: [{ id: 'tc-out', name: 'lookup', input: { q: 'out' }, providerState }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 1, outputTokens: 1 },
+    }
+
+    emit('llm.request', request('c1', { messages: history }))
+    emit('llm.response', response('c1', { output: answer }))
+
+    const recorded = startSpan.mock.calls.map(c => c[1])
+    for (const { value } of startSpan.mock.results) {
+      const span = value as Span
+      recorded.push(
+        vi.mocked(span.setAttribute).mock.calls,
+        vi.mocked(span.setAttributes).mock.calls,
+        vi.mocked(span.addEvent).mock.calls,
+      )
+    }
+    const all = JSON.stringify(recorded)
+    expect(all).not.toContain(SECRET)
+    expect(all).not.toContain('providerState')
+
+    const chat = spanNamed('chat m')
+    const input = JSON.parse(attrOf(chat, 'gen_ai.input.messages') as string) as Array<{ parts: unknown[] }>
+    expect(input[1]!.parts).toEqual([{ type: 'tool_call', id: 'tc-in', name: 'search', arguments: { q: 'in' } }])
+    const out = JSON.parse(attrOf(chat, 'gen_ai.output.messages') as string) as Array<{ parts: unknown[] }>
+    expect(out[0]!.parts).toEqual([{ type: 'tool_call', id: 'tc-out', name: 'lookup', arguments: { q: 'out' } }])
+  })
 })
