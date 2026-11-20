@@ -154,8 +154,7 @@ const observer = createOtelObserver(tracer, {
 ## Not implemented
 
 - `invoke_workflow`: the root is always `invoke_agent`, also for a graph of steps.
-- Reasoning token metrics and attributes; streaming metrics (time to first chunk, time per output
-  chunk).
+- Streaming metrics (time to first chunk, time per output chunk).
 - Per-modality cache counts (`gen_ai.usage.text.cache_read.input_tokens` and the like): the
   adapters do not split tokens by modality.
 - `gen_ai.tool.type`, `gen_ai.tool.description`, `gen_ai.response.model`, `gen_ai.response.id` and
