@@ -119,8 +119,17 @@ describe('toOutputMessages', () => {
     expect(toOutputMessages(ended, BIG)).toEqual([{ role: 'assistant', parts: [{ type: 'text', content: 'Done.' }] }])
   })
 
+  it('puts the reasoning first, as a reasoning part, cut to max', () => {
+    const reasoned: LLMResponse = { ...ended, reasoning: 'Think it through.' }
+
+    expect(toOutputMessages(reasoned, BIG)).toEqual([
+      { role: 'assistant', parts: [{ type: 'reasoning', content: 'Think it through.' }, { type: 'text', content: 'Done.' }] },
+    ])
+    expect(toOutputMessages(reasoned, 5)[0]!.parts[0]).toEqual({ type: 'reasoning', content: 'Think…' })
+  })
+
   it('validates against the output-messages schema', () => {
-    for (const res of [toolUse, ended]) {
+    for (const res of [toolUse, ended, { ...toolUse, reasoning: 'Search first.' }]) {
       const mapped = toOutputMessages(res, BIG)
       expect(mapped).toHaveLength(1)
       expect(validOutput(mapped), JSON.stringify(validOutput.errors)).toBe(true)

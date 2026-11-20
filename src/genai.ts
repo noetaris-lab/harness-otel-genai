@@ -38,6 +38,7 @@ function createInstruments(meter: Meter) {
     usageOutput: meter.createCounter('gen_ai.client.inference.usage.output_tokens', { unit: '{token}' }),
     usageCacheRead: meter.createCounter('gen_ai.client.inference.usage.cache_read.input_tokens', { unit: '{token}' }),
     usageCacheWrite: meter.createCounter('gen_ai.client.inference.usage.cache_write.input_tokens', { unit: '{token}' }),
+    usageReasoning: meter.createCounter('gen_ai.client.inference.usage.reasoning.output_tokens', { unit: '{token}' }),
     operationInput: histogram('gen_ai.client.inference.operation.input_tokens', '{token}', TOKEN_COUNTS),
     operationOutput: histogram('gen_ai.client.inference.operation.output_tokens', '{token}', TOKEN_COUNTS),
     agentDuration: histogram('gen_ai.invoke_agent.duration', 's', AGENT_SECONDS),
@@ -146,6 +147,8 @@ export function genai(options?: GenAIOptions): OtelExtension {
       // as: optional chaining reads nothing from a missing or non-object tokens value
       const input = (tokens as Payload | undefined)?.['input']
       const output = (tokens as Payload | undefined)?.['output'] // as: see input
+      // Part of the output count; absent when the adapter cannot know it.
+      const reasoning = (tokens as Payload | undefined)?.['reasoning'] // as: see input
       // Parts of the input count; absent when the adapter cannot know them.
       const cacheRead = (tokens as Payload | undefined)?.['cacheRead'] // as: see input
       const cacheWrite = (tokens as Payload | undefined)?.['cacheWrite'] // as: see input
@@ -162,6 +165,8 @@ export function genai(options?: GenAIOptions): OtelExtension {
         } else if (isNumber(cacheWrite)) {
           metrics.usageCacheWrite.add(cacheWrite, usage)
         }
+        // The spec allows only positive counts here, and no modality.
+        if (isNumber(reasoning) && reasoning > 0) metrics.usageReasoning.add(reasoning, base)
         metrics.operationInput.record(input, base)
         metrics.operationOutput.record(output, base)
       }
@@ -171,6 +176,7 @@ export function genai(options?: GenAIOptions): OtelExtension {
       if (isNumber(input) && isNumber(output)) {
         chat.span.setAttribute('gen_ai.usage.input_tokens', input)
         chat.span.setAttribute('gen_ai.usage.output_tokens', output)
+        if (isNumber(reasoning)) chat.span.setAttribute('gen_ai.usage.reasoning.output_tokens', reasoning)
         if (isNumber(cacheRead)) chat.span.setAttribute('gen_ai.usage.cache_read.input_tokens', cacheRead)
         if (isNumber(cacheWrite)) chat.span.setAttribute('gen_ai.usage.cache_write.input_tokens', cacheWrite)
         for (const [ttl, count] of byTtl ?? []) chat.span.setAttribute(`harness.usage.cache_write.${ttl}.input_tokens`, count)

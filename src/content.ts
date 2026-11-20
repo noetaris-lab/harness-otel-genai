@@ -83,9 +83,15 @@ export function toSystemInstructions(system: string | readonly TextBlock[], max:
   return typeof system === 'string' ? [text(system, max)] : system.map(b => text(b.text, max))
 }
 
-/** `gen_ai.output.messages`. The finish reason goes on `gen_ai.response.finish_reasons`, not here. */
+/**
+ * `gen_ai.output.messages`: the reasoning first when there is any, then the assistant parts. The
+ * finish reason goes on `gen_ai.response.finish_reasons`, not here.
+ */
 export function toOutputMessages(response: LLMResponse, max: number): Array<{ role: string; parts: Part[] }> {
-  return [{ role: 'assistant', parts: assistantParts(response.text, response.toolCalls, max) }]
+  const reasoning = response.reasoning !== undefined && response.reasoning !== ''
+    ? [{ type: 'reasoning', content: limit(response.reasoning, max) }]
+    : []
+  return [{ role: 'assistant', parts: [...reasoning, ...assistantParts(response.text, response.toolCalls, max)] }]
 }
 
 /** `gen_ai.tool.definitions`, without descriptions (not recommended by default). */

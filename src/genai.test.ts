@@ -214,6 +214,27 @@ describe('chat span', () => {
     expect(hasAttr(spanNamed('chat m'), 'gen_ai.usage.cache_write.input_tokens')).toBe(false)
   })
 
+  it('records the reasoning count on the chat span', () => {
+    const { emit, spanNamed } = setup()
+    emit('llm.request', request('c1'))
+
+    emit('llm.response', response('c1', { tokens: { input: 10, output: 40, reasoning: 32 } }))
+
+    expect(attrOf(spanNamed('chat m'), 'gen_ai.usage.reasoning.output_tokens')).toBe(32)
+  })
+
+  it('records a reasoning count of 0 and none when the response has no count', () => {
+    const zero = setup()
+    zero.emit('llm.request', request('c1'))
+    zero.emit('llm.response', response('c1', { tokens: { input: 10, output: 4, reasoning: 0 } }))
+    const absent = setup()
+    absent.emit('llm.request', request('c1'))
+    absent.emit('llm.response', response('c1'))
+
+    expect(attrOf(zero.spanNamed('chat m'), 'gen_ai.usage.reasoning.output_tokens')).toBe(0)
+    expect(hasAttr(absent.spanNamed('chat m'), 'gen_ai.usage.reasoning.output_tokens')).toBe(false)
+  })
+
   it('sets no cache attributes when the response has no cache counts', () => {
     const { emit, spanNamed } = setup()
     emit('llm.request', request('c1'))
@@ -429,6 +450,7 @@ describe('metrics', () => {
     ['gen_ai.client.inference.usage.output_tokens', 'counter', '{token}', undefined],
     ['gen_ai.client.inference.usage.cache_read.input_tokens', 'counter', '{token}', undefined],
     ['gen_ai.client.inference.usage.cache_write.input_tokens', 'counter', '{token}', undefined],
+    ['gen_ai.client.inference.usage.reasoning.output_tokens', 'counter', '{token}', undefined],
     ['gen_ai.client.inference.operation.input_tokens', 'histogram', '{token}', TOKENS],
     ['gen_ai.client.inference.operation.output_tokens', 'histogram', '{token}', TOKENS],
     ['gen_ai.invoke_agent.duration', 'histogram', 's', AGENT_S],
@@ -509,6 +531,20 @@ describe('metrics', () => {
 
     expect(get('gen_ai.client.inference.usage.cache_read.input_tokens').add).toHaveBeenCalledOnce()
     expect(get('gen_ai.client.inference.usage.cache_write.input_tokens').add).not.toHaveBeenCalled()
+  })
+
+  it('adds the reasoning count to the reasoning counter without modality, only when above 0', () => {
+    const { emit, get } = setup()
+    emit('llm.request', request('c1'))
+    emit('llm.request', request('c2'))
+    emit('llm.request', request('c3'))
+
+    emit('llm.response', response('c1', { tokens: { input: 10, output: 40, reasoning: 32 } }))
+    emit('llm.response', response('c2', { tokens: { input: 10, output: 4, reasoning: 0 } }))
+    emit('llm.response', response('c3'))
+
+    const base = { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'p', 'gen_ai.request.model': 'm' }
+    expect(get('gen_ai.client.inference.usage.reasoning.output_tokens').add.mock.calls).toEqual([[32, base]])
   })
 
   it('records cache counts for a response with no open span', () => {
