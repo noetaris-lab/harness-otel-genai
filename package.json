@@ -1,6 +1,7 @@
 {
   "name": "@noetaris/harness-otel-genai",
   "version": "0.4.0",
+  "license": "MIT",
   "description": "GenAI semantic-conventions extension for @noetaris/harness-otel",
   "type": "module",
   "repository": {
